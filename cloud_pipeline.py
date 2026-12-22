@@ -49,7 +49,14 @@ except Exception as e:
     log.error(f"Failed to initialize BigQuery client: {e}")
     raise
 
-ai_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+# A Gemini call with no time limit can hang forever, and a hung call stops the
+# 5.5-hour check below from ever running, so GitHub kills the job at 6 hours.
+# 2 minutes per call is far above a normal reply; a timed-out posting is
+# skipped like any other failed one.
+ai_client = genai.Client(
+    api_key=os.getenv("GEMINI_API_KEY"),
+    http_options=types.HttpOptions(timeout=120_000),  # milliseconds
+)
 
 
 def is_us_job(job):
@@ -346,6 +353,20 @@ Return JSON with exactly these fields:
         return None, "fallback_raw"
 
 
+SAVE_EVERY = 50
+
+
+def save_rows(rows, metrics):
+    try:
+        job_config = bigquery.LoadJobConfig(write_disposition="WRITE_APPEND")
+        load_job = bq_client.load_table_from_json(rows, TABLE_ID, job_config=job_config)
+        load_job.result()
+        metrics["loaded"] += len(rows)
+        log.info(f"Saved {len(rows)} rows to BigQuery ({metrics['loaded']} so far)")
+    except Exception as bq_err:
+        log.error(f"BigQuery rejected a batch of {len(rows)} rows: {bq_err}")
+
+
 def main():
     start_time = time.time()
 
@@ -424,12 +445,13 @@ def main():
     total_to_process = len(job_list)
     log.info(f"Dedup complete. Processing {total_to_process} unique net-new items...")
 
-    buffer = []
+    buffer = []    # every enriched row, for the backup file
+    pending = []   # enriched rows not yet saved to BigQuery
     consecutive_exhaustions = 0
     for job in job_list:
-        # GitHub stops any job at 6 hours, and rows are only saved after this
-        # loop ends. On a long Gemini outage the 503 retries can stretch the
-        # run, so stop starting new postings at 5.5 hours and save what's done.
+        # GitHub stops any job at 6 hours. On a long Gemini outage the 503
+        # retries can stretch the run, so stop starting new postings at
+        # 5.5 hours and save what's done.
         # Postings not reached aren't written, so they can be picked up again
         # by a later run if they are still in its date window.
         if time.time() - start_time > 5.5 * 3600:
@@ -440,6 +462,12 @@ def main():
         metrics[status] += 1
         if row:
             buffer.append(row)
+            pending.append(row)
+            # Save every 50 rows as the run goes, so a run that gets stopped
+            # early loses at most its last few rows, not the whole day.
+            if len(pending) >= SAVE_EVERY:
+                save_rows(pending, metrics)
+                pending = []
         consecutive_exhaustions = consecutive_exhaustions + 1 if status == "exhausted_raw" else 0
         if consecutive_exhaustions >= 3:
             log.critical("Consecutive rate limits. Aborting loop early to safeguard data.")
@@ -454,17 +482,8 @@ def main():
         except Exception as backup_err:
             log.error(f"Failed to write backup file: {backup_err}")
 
-    if buffer:
-        chunk_size = 50
-        for i in range(0, len(buffer), chunk_size):
-            chunk = buffer[i:i + chunk_size]
-            try:
-                job_config = bigquery.LoadJobConfig(write_disposition="WRITE_APPEND")
-                load_job = bq_client.load_table_from_json(chunk, TABLE_ID, job_config=job_config)
-                load_job.result()
-                metrics["loaded"] += len(chunk)
-            except Exception as bq_err:
-                log.error(f"BigQuery rejection on batch {i}-{i+chunk_size}: {bq_err}")
+    if pending:
+        save_rows(pending, metrics)
 
     elapsed = int(time.time() - start_time)
     summary = (
